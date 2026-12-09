@@ -23,8 +23,8 @@ config:
   # Linux/MacOS interfaces are named "eth0", "wlan0", "wlp1s0", "enp2s0"...
   # For Windows use the interfaces pretty name: "Ethernet 2", "Wi-Fi", ...
   # Leave the fields empty if the card does not exist on your setup
-  ETH: en0 # Ethernet Card
-  WLO: ''  # Wi-Fi Card
+  ETH: '' # Ethernet Card
+  WLO: '' # Wi-Fi Card
 
   # CPU fan
   # For Linux/MacOS platforms, the CPU fan is amongst all fan sensors gathered from the motherboard chipset
@@ -79,14 +79,14 @@ display:
 
 CUSTOM:
   PLEX:
-    url: https://10.0.1.10:32400
-    token: yAztfA5Y6bgaV5vDXs_x
+    url: https://a.b.c.d:e
+    token: xxx
     cache_ttl: 60
   PROXMOX:
-    host: https://10.0.1.20:8006
+    host: https://a.b.c.d:e
     username: api@pam
     token_id: homepage
-    token_secret: 0f8a4235-b39e-4770-b9bc-4c3df6bc0234
+    token_secret: xxx
     cache_ttl: 60
     verify_ssl: false
-    node: pve
+    node: bonnie
