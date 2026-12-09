@@ -27,7 +27,7 @@ import locale
 import math
 import os
 import platform
-import random
+import subprocess
 import sys
 from typing import List
 
@@ -663,6 +663,26 @@ class Memory:
 class Disk:
     last_values_disk_usage = []
 
+    @staticmethod
+    def _get_zpool_usage(pool_name: str):
+        try:
+            result = subprocess.run(
+                ["zpool", "list", "-Hp", "-o", "size,alloc,free,cap", pool_name],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            line = result.stdout.strip().splitlines()[0]
+            size_str, used_str, free_str, cap_str = line.split("\t")
+            total = int(size_str)
+            used = int(used_str)
+            free = int(free_str)
+            percent = float(str(cap_str).rstrip("%"))
+            return used, free, percent
+        except Exception as e:
+            logger.debug('Failed reading zpool info for "%s": %s' % (pool_name, e))
+            return None
+
     @classmethod
     def stats(cls):
         if 'MOUNTS' not in config.THEME_DATA['STATS']['DISK']:
@@ -679,10 +699,23 @@ class Disk:
                 logger.warning('Invalid mount point in config: "%s"' % mountpoint)
                 continue
 
-            used = sensors.Disk.disk_used(mountpoint)
-            free = sensors.Disk.disk_free(mountpoint)
+            # Special-case: when displaying `/mnt/cache`, prefer the ZFS pool named `cache`.
+            if str(mountpoint).rstrip("/") == "/mnt/cache":
+                zpool_usage = cls._get_zpool_usage("cache")
+                if zpool_usage is not None:
+                    used, free, disk_usage_percent = zpool_usage
+                    logger.debug('ZFS pool usage value: "%s" for "%s"' % (disk_usage_percent, mountpoint))
+                else:
+                    used = sensors.Disk.disk_used(mountpoint)
+                    free = sensors.Disk.disk_free(mountpoint)
+                    disk_usage_percent = sensors.Disk.disk_usage_percent(mountpoint)
+            else:
+                used = sensors.Disk.disk_used(mountpoint)
+                free = sensors.Disk.disk_free(mountpoint)
+                logger.debug('Free value: "%s" for "%s"' % (free, mountpoint))
 
-            disk_usage_percent = sensors.Disk.disk_usage_percent(mountpoint)
+                disk_usage_percent = sensors.Disk.disk_usage_percent(mountpoint)
+                logger.debug('Disk usage value: "%s" for "%s"' % (disk_usage_percent, mountpoint))
 
             # Guard against NaN values coming from sensors implementation
             if math.isnan(disk_usage_percent):
