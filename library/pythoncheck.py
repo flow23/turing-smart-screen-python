@@ -23,8 +23,8 @@ import os
 import sys
 
 # Oldest / newest version supported
-MIN_PYTHON = (3, 9)
-MAX_PYTHON = (3, 13)
+MIN_PYTHON = (3, 10)
+MAX_PYTHON = (3, 14)
 
 
 def check_python_version():
@@ -32,7 +32,7 @@ def check_python_version():
 
     if current_version < MIN_PYTHON or current_version > MAX_PYTHON:
         print(f"[ERROR] Python {current_version[0]}.{current_version[1]} is not supported by this program. "
-              f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}-{MAX_PYTHON[0]}.{MAX_PYTHON[1]} required.")
+              f"Python {MIN_PYTHON[0]}.{MIN_PYTHON[1]}-{MAX_PYTHON[0]}.{MAX_PYTHON[1]} required on platform {sys.platform}.")
         try:
             sys.exit(0)
         except:

@@ -44,6 +44,12 @@ class Orientation(IntEnum):
     REVERSE_LANDSCAPE = 3
 
 
+# The screen resets itself when the program starts, so its COM port can disappear or change for a
+# few seconds: opening it is retried instead of giving up (and exiting) on the first failure.
+SERIAL_OPEN_ATTEMPTS = 10
+SERIAL_OPEN_RETRY_DELAY = 1  # seconds
+
+
 class LcdComm(ABC):
     def __init__(self, com_port: str = "AUTO", display_width: int = 320, display_height: int = 480,
                  update_queue: Optional[queue.Queue] = None):
@@ -77,6 +83,14 @@ class LcdComm(ABC):
             ImageFont.FreeTypeFont # value= a loaded freetype font
         ] = {}
 
+        # Remember the bounding box drawn by the last DisplayText() call at a given (x, y) origin, so the
+        # next call can redraw the union of the old and new areas and fully erase any previous text that is
+        # narrower/shorter than what replaces it, regardless of font metrics ("ghosting" prevention).
+        self.text_bbox_cache: Dict[
+            Tuple[int, int],  # key=(x, y) origin as passed to DisplayText()
+            Tuple[int, int, int, int]  # value=(left, top, right, bottom) actually drawn
+        ] = {}
+
     def get_width(self) -> int:
         if self.orientation == Orientation.PORTRAIT or self.orientation == Orientation.REVERSE_PORTRAIT:
             return self.display_width
@@ -90,28 +104,36 @@ class LcdComm(ABC):
             return self.display_width
 
     def openSerial(self):
-        if self.com_port == 'AUTO':
-            self.com_port = self.auto_detect_com_port()
-            if not self.com_port:
-                logger.error(
-                    "Cannot find COM port automatically, please run Configuration again and select COM port manually")
-                try:
-                    sys.exit(0)
-                except:
-                    os._exit(0)
+        # self.com_port is kept as configured ("AUTO" or a port name): on AUTO the port is
+        # detected again at every attempt, since it can change while the screen resets.
+        for attempt in range(1, SERIAL_OPEN_ATTEMPTS + 1):
+            com_port = self.com_port
+            if com_port == 'AUTO':
+                com_port = self.auto_detect_com_port()
+                if not com_port:
+                    logger.warning(
+                        f"Cannot find COM port automatically, retrying ({attempt}/{SERIAL_OPEN_ATTEMPTS})")
+                    time.sleep(SERIAL_OPEN_RETRY_DELAY)
+                    continue
+                logger.debug(f"Auto detected COM port: {com_port}")
             else:
-                logger.debug(f"Auto detected COM port: {self.com_port}")
-        else:
-            logger.debug(f"Static COM port: {self.com_port}")
+                logger.debug(f"Static COM port: {com_port}")
 
-        try:
-            self.lcd_serial = serial.Serial(self.com_port, 115200, timeout=1, rtscts=True)
-        except Exception as e:
-            logger.error(f"Cannot open COM port {self.com_port}: {e}")
             try:
-                sys.exit(0)
-            except:
-                os._exit(0)
+                self.lcd_serial = serial.Serial(com_port, 115200, timeout=1, rtscts=True)
+                return
+            except Exception as e:
+                logger.warning(
+                    f"Cannot open COM port {com_port}: {e} - retrying ({attempt}/{SERIAL_OPEN_ATTEMPTS})")
+                time.sleep(SERIAL_OPEN_RETRY_DELAY)
+
+        logger.error(
+            f"Cannot open COM port after {SERIAL_OPEN_ATTEMPTS} attempts. If the screen is connected, run "
+            f"Configuration again and select the COM port manually")
+        try:
+            sys.exit(0)
+        except:
+            os._exit(0)
 
     def closeSerial(self):
         if self.lcd_serial is not None:
@@ -257,9 +279,9 @@ class LcdComm(ABC):
         font_color = parse_color(font_color)
         background_color = parse_color(background_color)
 
-        assert x <= self.get_width(), 'Text X coordinate ' + str(x) + ' must be <= display width ' + str(
+        assert x <= self.get_width(), 'Text "' + text + '" X coordinate ' + str(x) + ' must be <= display width ' + str(
             self.get_width())
-        assert y <= self.get_height(), 'Text Y coordinate ' + str(y) + ' must be <= display height ' + str(
+        assert y <= self.get_height(), 'Text "' + text + '" Y coordinate ' + str(y) + ' must be <= display height ' + str(
             self.get_height())
         assert len(text) > 0, 'Text must not be empty'
         assert font_size > 0, "Font size must be > 0"
@@ -290,6 +312,17 @@ class LcdComm(ABC):
             # Let's extend the bounding box to the next whole pixel in all directions
             left, top = math.floor(left), math.floor(top)
             right, bottom = math.ceil(right), math.ceil(bottom)
+
+            # Union with the area drawn last time at this same origin, so a new value that is narrower/shorter
+            # than the previous one still gets its old pixels repainted with the background (prevents ghosting
+            # of stale glyph fragments, independent of font metrics).
+            bbox_key = (x, y)
+            prev_bbox = self.text_bbox_cache.get(bbox_key)
+            self.text_bbox_cache[bbox_key] = (left, top, right, bottom)
+            if prev_bbox is not None:
+                prev_left, prev_top, prev_right, prev_bottom = prev_bbox
+                left, top = min(left, prev_left), min(top, prev_top)
+                right, bottom = max(right, prev_right), max(bottom, prev_bottom)
         else:
             left, top, right, bottom = x, y, x + width, y + height
 
@@ -326,7 +359,8 @@ class LcdComm(ABC):
                            bar_color: Color = (0, 0, 0),
                            bar_outline: bool = True,
                            background_color: Color = (255, 255, 255),
-                           background_image: Optional[str] = None):
+                           background_image: Optional[str] = None,
+                           reverse_direction: Optional[bool] = False):
         # Generate a progress bar and display it
         # Provide the background image path to display progress bar with transparent background
 
@@ -356,12 +390,38 @@ class LcdComm(ABC):
             # Crop bitmap to keep only the progress bar background
             bar_image = bar_image.crop(box=(x, y, x + width, y + height))
 
-        # Draw progress bar
-        bar_filled_width = (value / (max_value - min_value) * width) - 1
-        if bar_filled_width < 0:
-            bar_filled_width = 0
+        # Draw progress bar. Fill has to be computed from the offset
+        # into [min_value, max_value], not the raw value; otherwise a
+        # bar with min_value > 0 (e.g. a 25..95 temperature bar) is
+        # filled by the wrong fraction. DisplayRadialProgressBar below
+        # already does this correctly. See issue #954.
+        if width > height:
+            bar_filled_width = ((value - min_value) / (max_value - min_value) * width) - 1
+            if bar_filled_width < 0:
+                bar_filled_width = 0
+        else:
+            bar_filled_height = ((value - min_value) / (max_value - min_value) * height) - 1
+            if bar_filled_height < 0:
+                bar_filled_height = 0
         draw = ImageDraw.Draw(bar_image)
-        draw.rectangle([0, 0, bar_filled_width, height - 1], fill=bar_color, outline=bar_color)
+
+        # most common setting
+        x1 = 0
+        y1 = 0
+        x2 = width - 1
+        y2 = height - 1
+
+        if width > height:
+            if reverse_direction is True:
+                x1 = width - 1 - bar_filled_width
+            else:
+                x2 = bar_filled_width
+        else:
+            if reverse_direction is True:
+                y2 = bar_filled_height
+            else:
+                y1 = height - 1 - bar_filled_height
+        draw.rectangle([x1, y1, x2, y2], fill=bar_color, outline=bar_color)
 
         if bar_outline:
             # Draw outline
@@ -381,7 +441,8 @@ class LcdComm(ABC):
                          axis_font: str = "./res/fonts/roboto/Roboto-Black.ttf",
                          axis_font_size: int = 10,
                          background_color: Color = (255, 255, 255),
-                         background_image: Optional[str] = None):
+                         background_image: Optional[str] = None,
+                         axis_minmax_format: str = "{:0.0f}"):
         # Generate a plot graph and display it
         # Provide the background image path to display plot graph with transparent background
 
@@ -421,7 +482,7 @@ class LcdComm(ABC):
 
         step = width / len(values)
         # pre compute yScale multiplier value
-        yScale = height / (max_value - min_value)
+        yScale = (height / (max_value - min_value)) if (max_value - min_value) != 0 else 0
 
         plotsX = []
         plotsY = []
@@ -452,13 +513,13 @@ class LcdComm(ABC):
 
             # Draw Legend
             draw.line([0, 0, 1, 0], fill=axis_color)
-            text = f"{int(max_value)}"
+            text = axis_minmax_format.format(max_value)
             ttfont = self.open_font(axis_font, axis_font_size)
             _, top, right, bottom = ttfont.getbbox(text)
             draw.text((2, 0 - top), text,
                       font=ttfont, fill=axis_color)
 
-            text = f"{int(min_value)}"
+            text = axis_minmax_format.format(min_value)
             _, top, right, bottom = ttfont.getbbox(text)
             draw.text((width - 1 - right, height - 2 - bottom), text,
                       font=ttfont, fill=axis_color)
